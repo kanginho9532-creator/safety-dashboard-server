@@ -493,16 +493,41 @@ app.post('/api/update-visit', async (req, res) => {
   }
 });
 
+const recentVisitDuplicates = new Map();
+function shiftIsoDay(dateStr, diff) {
+  const m = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + diff));
+  return dt.toISOString().slice(0, 10);
+}
+
 app.post('/api/duplicate-page', async (req, res) => {
   try {
     const { sourcePageId, propertyName, date } = req.body;
     if (!sourcePageId || !propertyName || !date) {
       return res.status(400).json({ ok: false, error: 'sourcePageId, propertyName, date required' });
     }
+    const nowMs = Date.now();
+    for (const [k, v] of recentVisitDuplicates.entries()) {
+      if (nowMs - v.createdAt > 15000) recentVisitDuplicates.delete(k);
+    }
+    if (propertyName === '연락요청 일자') {
+      const recent = recentVisitDuplicates.get(sourcePageId);
+      if (recent && shiftIsoDay(recent.visitDate, -1) === String(date).slice(0, 10)) {
+        await notion.pages.update({
+          page_id: recent.newPageId,
+          properties: { '연락요청 일자': { date: { start: date } } }
+        });
+        recentVisitDuplicates.delete(sourcePageId);
+        return res.json({ ok: true, newPageId: recent.newPageId, merged: true });
+      }
+    }
     const sourcePage = await notion.pages.retrieve({ page_id: sourcePageId });
     const newProperties = {};
     for (const [key, prop] of Object.entries(sourcePage.properties || {})) {
       if (NON_COPYABLE_TYPES.includes(prop.type) || (['방문일자','연락요청 일자'].includes(propertyName) && visitPhotoField(key))) continue;
+      if (propertyName === '방문일자' && key === '연락요청 일자') continue;
+      if (propertyName === '연락요청 일자' && key === '방문일자') continue;
       const cloned = cloneWritableProperty(prop);
       if (cloned) newProperties[key] = cloned;
     }
@@ -511,6 +536,9 @@ app.post('/api/duplicate-page', async (req, res) => {
       newProperties['K2B등록여부'] = { checkbox: false };
     }
     const newPage = await notion.pages.create({ parent: { database_id: DB_ID }, properties: newProperties });
+    if (propertyName === '방문일자') {
+      recentVisitDuplicates.set(sourcePageId, { newPageId: newPage.id, visitDate: String(date).slice(0, 10), createdAt: nowMs });
+    }
     res.json({ ok: true, newPageId: newPage.id });
   } catch (err) {
     console.error('duplicate-page error:', err);
